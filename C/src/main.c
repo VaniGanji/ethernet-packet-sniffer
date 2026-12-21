@@ -13,7 +13,8 @@
 #define PCAP_TIMEOUT_MS      100
 #define PCAP_DISPATCH_COUNT  32
 
-static volatile int running = 1;
+static volatile sig_atomic_t running = 1;
+static pcap_t *g_handle = NULL;
 
 static packet_queue_t g_queue;
 
@@ -21,6 +22,10 @@ static void signal_handler(int sig)
 {
     (void)sig;
     running = 0;
+    if (g_handle != NULL)
+    {
+        pcap_breakloop(g_handle);   /* wakes up a blocked pcap_dispatch() */
+    }
 }
 
 static void packet_handler(uint8_t *user, const struct pcap_pkthdr *header, const uint8_t *packet)
@@ -76,8 +81,6 @@ int main(int argc, char *argv[])
 
     const char *interface = argv[1];
 
-    signal(SIGINT, signal_handler);
-
     queue_init(&g_queue);
 
     // Open the specified network interface for packet capture
@@ -97,6 +100,15 @@ int main(int argc, char *argv[])
         pcap_close(handle);
         return EXIT_FAILURE;
     }
+
+    g_handle = handle;
+
+    struct sigaction sa = {0};
+    sa.sa_handler = signal_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;                /* no SA_RESTART: interrupt blocking calls */
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);  /* systemd stops services with SIGTERM */
 
     ret = pthread_create(&decoder_tid, NULL, decoder_thread, NULL);
 
@@ -119,6 +131,11 @@ int main(int argc, char *argv[])
     while (running)
     {
         ret = pcap_dispatch(handle, PCAP_DISPATCH_COUNT, packet_handler, (uint8_t *)&g_queue);
+
+        if (ret == PCAP_ERROR_BREAK)
+        {
+            break;                      /* stopped by signal handler */
+        }
 
         if (ret < 0)
         {
